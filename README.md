@@ -12,7 +12,7 @@ Pure Ed25519 node identity cryptography with **zero `snow` dependency**, no file
 
 - `NodeKey` — in-memory Ed25519 signing key (`generate`, `from_seed`, `public`, `sign`, `node_id`, `fingerprint`), zeroized on drop.
 - `node_id` — standard base64 encoding of a 32-byte Ed25519 public key.
-- `verify` — strict Ed25519 signature verification (rejects small-order and non-canonical keys/signatures).
+- `verify` — Ed25519 signature verification via `ed25519-dalek`'s `verify_strict`.
 - `Fingerprint` — `SHA256:<base64>` display/parse type with constant-time `matches`.
 - `constant_time::eq` — length-checked constant-time byte-slice comparison.
 
