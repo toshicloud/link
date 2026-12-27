@@ -15,7 +15,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use toshi_link::wire::{self, MAX_DATA};
-use toshi_link::{Link, LinkError, Options, WireProtocol, initiate, respond};
+use toshi_link::{Link, LinkError, LinkReader, Options, WireProtocol, initiate, respond};
 use toshi_node_key::NodeKey;
 
 fn key() -> NodeKey {
@@ -720,6 +720,18 @@ fn assert_reader_stops(running: &Receiver<()>, why: &str) {
     );
 }
 
+/// The peer reads the end of the carrier with no close frame before it. It reads on a thread of its own, so an end
+/// that never comes fails the test instead of hanging it.
+fn assert_peer_reads_a_cut(mut peer: LinkReader) {
+    let (send, ended) = mpsc::channel();
+    std::thread::spawn(move || send.send(peer.read(&mut [0u8; 8]).map_err(LinkError::from)));
+    assert_eq!(
+        ended.recv_timeout(WAIT),
+        Ok(Err(LinkError::Truncated)),
+        "the peer reads the end"
+    );
+}
+
 /// The carrier refuses the peer's write. Linux refuses it as soon as the other side shuts both ways; macOS takes and
 /// drops the bytes until every descriptor of the other side is closed.
 fn assert_refuses(raw: &mut UnixStream, why: &str) {
@@ -836,8 +848,8 @@ fn a_reader_that_fails_closes_its_writer_and_aborts_the_carrier() {
     #[cfg(target_os = "linux")]
     assert_refuses(&mut raw, "a write into a carrier the failed reader aborted");
     assert_reader_stops(&running, "the failed reader aborted the carrier");
-    let (result, _iw) = read_all(initiator);
-    assert_eq!(result, Err(LinkError::Truncated));
+    let (ir, _iw) = initiator.split();
+    assert_peer_reads_a_cut(ir);
     assert_eq!(
         rw.write(b"x").map_err(LinkError::from),
         Err(LinkError::Closed),
@@ -852,4 +864,28 @@ fn a_reader_that_fails_closes_its_writer_and_aborts_the_carrier() {
     rw.write_all(b"y").unwrap();
     assert_eq!(ir.read(&mut out).unwrap(), 1);
     assert_eq!(out[0], b'y');
+}
+
+#[test]
+fn a_reader_the_peer_cut_off_ends_this_direction_while_both_halves_are_held() {
+    let (initiator, responder, raw, _running) = linked_with_no_read_timeout();
+    let (mut ir, _iw) = initiator.split();
+    let (mut rr, mut rw) = responder.split();
+    // The peer ends its direction with no close frame. Until the reader sees that, the writer goes on.
+    raw.shutdown(std::net::Shutdown::Write).unwrap();
+    let mut out = [0u8; 8];
+    rw.write_all(b"y").unwrap();
+    assert_eq!(ir.read(&mut out).unwrap(), 1);
+    assert_eq!(out[0], b'y');
+    assert_eq!(
+        rr.read(&mut out).map_err(LinkError::from),
+        Err(LinkError::Truncated)
+    );
+    // The failure alone ends this direction too, with the writer unused since and both halves still held.
+    assert_peer_reads_a_cut(ir);
+    assert_eq!(
+        rw.write(b"x").map_err(LinkError::from),
+        Err(LinkError::Closed),
+        "nothing goes out after its reader failed"
+    );
 }

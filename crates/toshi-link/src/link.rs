@@ -160,9 +160,16 @@ impl Outbound for std::os::unix::net::UnixStream {
         self.shutdown(std::net::Shutdown::Write)
     }
 
-    /// One socket carries both halves, so shutting both stops the reader's read at once.
+    /// One socket carries both halves, so shutting both stops the reader's read at once. Each direction is shut by a
+    /// call of its own: once the peer has ended its direction, macOS refuses `Shutdown::Both` as not connected and
+    /// leaves this one open. A direction refused that way is already shut, which is no error here.
     fn abort(&mut self) -> io::Result<()> {
-        self.shutdown(std::net::Shutdown::Both)
+        use std::net::Shutdown;
+        let [write, read] = [Shutdown::Write, Shutdown::Read].map(|how| match self.shutdown(how) {
+            Err(e) if e.kind() == io::ErrorKind::NotConnected => Ok(()),
+            shut => shut,
+        });
+        write.and(read)
     }
 }
 
