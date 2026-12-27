@@ -9,6 +9,7 @@
 
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -696,20 +697,55 @@ fn a_custom_wire_protocol_links_matching_peers_and_rejects_mismatched_magic_or_l
     );
 }
 
-/// A linked pair over a socket pair with no read timeout, with the initiator's own end of the socket beside it. The
-/// initiator stays silent and holds its end open, so a reader thread on the responder's side that nothing aborts
-/// waits for as long as the test runs: these cases observe the carrier, never a timeout.
-fn linked_with_no_read_timeout() -> (Link, Link, UnixStream) {
+/// The responder's read half, which its reader thread owns until it stops. The fields drop in this order, so once
+/// `_running` disconnects, the thread has let go of the carrier.
+struct ReadHalf {
+    carrier: UnixStream,
+    _running: Sender<()>,
+}
+
+impl Read for ReadHalf {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.carrier.read(buf)
+    }
+}
+
+/// The responder's reader thread stops, though the initiator still holds its end open. Its read has no timeout, so
+/// only an abort of the carrier ends it.
+fn assert_reader_stops(running: &Receiver<()>, why: &str) {
+    assert_eq!(
+        running.recv_timeout(WAIT),
+        Err(RecvTimeoutError::Disconnected),
+        "{why}"
+    );
+}
+
+/// The carrier refuses the peer's write. Linux refuses it as soon as the other side shuts both ways; macOS takes and
+/// drops the bytes until every descriptor of the other side is closed.
+fn assert_refuses(raw: &mut UnixStream, why: &str) {
+    let refused = raw.write(&[0]).expect_err(why);
+    assert_eq!(refused.kind(), std::io::ErrorKind::BrokenPipe, "{refused}");
+}
+
+/// A linked pair over a socket pair with no read timeout, with the initiator's own end of the socket beside it, and
+/// a channel that disconnects when the responder's reader thread stops. The initiator stays silent and holds its end
+/// open, so a reader thread on the responder's side that nothing aborts waits for as long as the test runs.
+fn linked_with_no_read_timeout() -> (Link, Link, UnixStream, Receiver<()>) {
     let (a, b) = UnixStream::pair().unwrap();
     for s in [&a, &b] {
         s.set_write_timeout(Some(WAIT)).unwrap();
     }
     let raw = a.try_clone().unwrap();
+    let (send, running) = mpsc::channel();
+    let read_half = ReadHalf {
+        carrier: b.try_clone().unwrap(),
+        _running: send,
+    };
     let (ik, rk) = (key(), key());
     let (i_pub, r_pub) = (ik.public(), rk.public());
     let responder = std::thread::spawn(move || {
         respond(
-            b.try_clone().unwrap(),
+            read_half,
             b,
             &rk,
             &move |k: &[u8; 32]| *k == i_pub,
@@ -718,22 +754,26 @@ fn linked_with_no_read_timeout() -> (Link, Link, UnixStream) {
         .unwrap()
     });
     let initiator = initiate(a.try_clone().unwrap(), a, &ik, &r_pub, &Options::default()).unwrap();
-    (initiator, responder.join().unwrap(), raw)
+    (initiator, responder.join().unwrap(), raw, running)
 }
 
 #[test]
 fn a_dropped_link_aborts_its_carrier_while_the_peer_holds_its_end_open() {
-    let (initiator, responder, mut raw) = linked_with_no_read_timeout();
+    let (initiator, responder, mut raw, running) = linked_with_no_read_timeout();
     drop(responder);
-    // The responder's socket is shut both ways, so its reader thread has read its end, and the peer's write fails.
-    let refused = raw
-        .write(&[0])
-        .expect_err("a write into a carrier the dropped link aborted");
-    assert_eq!(refused.kind(), std::io::ErrorKind::BrokenPipe, "{refused}");
-    drop(initiator);
+    // The responder's socket is shut both ways, so its reader thread reads its end and stops.
+    #[cfg(target_os = "linux")]
+    assert_refuses(&mut raw, "a write into a carrier the dropped link aborted");
+    assert_reader_stops(&running, "the dropped link aborted its carrier");
+    assert_refuses(
+        &mut raw,
+        "a write into a carrier the dropped link let go of",
+    );
+    let (result, _iw) = read_all(initiator);
+    assert_eq!(result.unwrap(), b"", "the close frame, then a clean end");
     // Twin: a dropped writer alone ends its own direction only. The peer reads its close frame and a clean end, and
     // what the peer still writes, the reader still reads.
-    let (initiator, responder, _raw) = linked_with_no_read_timeout();
+    let (initiator, responder, _raw, running) = linked_with_no_read_timeout();
     let (mut rr, rw) = responder.split();
     drop(rw);
     let (mut ir, mut iw) = initiator.split();
@@ -747,29 +787,42 @@ fn a_dropped_link_aborts_its_carrier_while_the_peer_holds_its_end_open() {
     let mut got = [0u8; 10];
     rr.read_exact(&mut got).unwrap();
     assert_eq!(&got, b"still here");
+    assert_eq!(
+        running.try_recv(),
+        Err(TryRecvError::Empty),
+        "the reader thread runs on"
+    );
 }
 
 #[test]
 fn split_halves_dropped_writer_first_abort_the_carrier_when_the_reader_goes() {
-    let (initiator, responder, mut raw) = linked_with_no_read_timeout();
+    let (initiator, responder, mut raw, running) = linked_with_no_read_timeout();
     let (rr, rw) = responder.split();
     drop(rw);
     // With its reader still held, the dropped writer ended its own direction only: the carrier still takes the
     // peer's bytes.
     raw.write_all(&[0])
         .expect("a write into a carrier whose reader is still held");
+    assert_eq!(
+        running.try_recv(),
+        Err(TryRecvError::Empty),
+        "the reader thread runs until the reader goes"
+    );
     drop(rr);
-    // The reader was the last half, so its drop shut the responder's socket both ways, and the peer's write fails.
-    let refused = raw
-        .write(&[0])
-        .expect_err("a write into a carrier the last dropped half aborted");
-    assert_eq!(refused.kind(), std::io::ErrorKind::BrokenPipe, "{refused}");
+    // The reader was the last half, so its drop shut the responder's socket both ways.
+    #[cfg(target_os = "linux")]
+    assert_refuses(
+        &mut raw,
+        "a write into a carrier the last dropped half aborted",
+    );
+    assert_reader_stops(&running, "the last dropped half aborted the carrier");
+    assert_refuses(&mut raw, "a write into a carrier both halves let go of");
     drop(initiator);
 }
 
 #[test]
 fn a_reader_that_fails_closes_its_writer_and_aborts_the_carrier() {
-    let (initiator, responder, mut raw) = linked_with_no_read_timeout();
+    let (initiator, responder, mut raw, running) = linked_with_no_read_timeout();
     let (mut rr, mut rw) = responder.split();
     // A frame no key sealed, written past the initiator's link straight onto the carrier.
     raw.write_all(&wire::frame(&[0u8; 32])).unwrap();
@@ -778,18 +831,20 @@ fn a_reader_that_fails_closes_its_writer_and_aborts_the_carrier() {
         rr.read(&mut out).map_err(LinkError::from),
         Err(LinkError::Decrypt)
     );
+    // The failure alone aborts the carrier, before the writer is used and with both halves still held: the reader
+    // thread stops, and the peer reads an end with no close frame before it.
+    #[cfg(target_os = "linux")]
+    assert_refuses(&mut raw, "a write into a carrier the failed reader aborted");
+    assert_reader_stops(&running, "the failed reader aborted the carrier");
+    let (result, _iw) = read_all(initiator);
+    assert_eq!(result, Err(LinkError::Truncated));
     assert_eq!(
         rw.write(b"x").map_err(LinkError::from),
         Err(LinkError::Closed),
         "nothing goes out after its reader failed"
     );
-    let refused = raw
-        .write(&[0])
-        .expect_err("a write into a carrier the failed reader aborted");
-    assert_eq!(refused.kind(), std::io::ErrorKind::BrokenPipe, "{refused}");
-    drop(initiator);
     // Twin: a frame the peer sealed reads as its data, and the writer goes on.
-    let (initiator, responder, _raw) = linked_with_no_read_timeout();
+    let (initiator, responder, _raw, _running) = linked_with_no_read_timeout();
     let (mut rr, mut rw) = responder.split();
     let (mut ir, mut iw) = initiator.split();
     iw.write_all(b"x").unwrap();
