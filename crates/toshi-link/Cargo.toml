@@ -1,0 +1,17 @@
+[package]
+name = "toshi-link"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Noise XX encrypted node-to-node link framing with Ed25519 node-key authentication."
+readme = "../../README.md"
+keywords = ["noise", "encryption", "ed25519", "framing"]
+categories = ["cryptography", "network-programming"]
+
+[dependencies]
+snow = { version = "0.10.3", default-features = false, features = ["use-curve25519", "use-chacha20poly1305", "use-sha2", "use-getrandom"] }
+toshi-node-key = { path = "../toshi-node-key", version = "0.1.0" }
+zeroize = "1"
